@@ -1,0 +1,34 @@
+[package]
+name = "pitwall-processor"
+version = "0.1.0"
+edition = "2021"
+description = "Reads car telemetry from Kafka and keeps a live digital twin per car"
+
+[lib]
+name = "processor"
+path = "src/lib.rs"
+
+[dependencies]
+# Protobuf: decodes the telemetry messages.
+prost = "0.14"
+prost-types = "0.14"
+# JSON: twins and alerts are written to Kafka as JSON.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Kafka client. "cmake-build" compiles the underlying C library from source,
+# so nothing extra has to be installed.
+rdkafka = { version = "0.38", features = ["cmake-build"] }
+# A tiny HTTP server for /metrics.
+tiny_http = "0.12"
+# Lets the program notice "please stop" signals and shut down cleanly.
+signal-hook = "0.3"
+
+[[bin]]
+name = "processor"
+path = "src/main.rs"
+
+[build-dependencies]
+# Turns proto/vehicle_data.proto into Rust types at build time.
+prost-build = "0.14"
+# Ships the protoc compiler, so nothing has to be installed by hand.
+protoc-bin-vendored = "3"
