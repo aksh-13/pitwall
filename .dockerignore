@@ -1,0 +1,7 @@
+# Keep big or irrelevant folders out of Docker builds.
+**/target
+bin
+out
+docs
+.superpowers
+notes

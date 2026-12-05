@@ -1,0 +1,6 @@
+bin/
+out/
+processor/target/
+.superpowers/
+.DS_Store
+notes/
