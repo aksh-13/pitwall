@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pitwall</title>
+<style>
+  /* Colours. Battery level uses one hue in five steps (darker = fuller on the
+     light theme, lighter = fuller on the dark theme). Red is reserved for
+     alerts and always comes with a "!" so colour is never the only cue. */
+  :root {
+    --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666; --line: #e7e7e7;
+    --b0: #84b9f3; --b1: #519ced; --b2: #257de0; --b3: #1b64be; --b4: #0e3d7e;
+    --critical: #dc3c3d; --on-critical: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c; --line: #303030;
+      --b0: #1757ac; --b1: #2370cd; --b2: #338ced; --b3: #6aabf1; --b4: #b6d5f8;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 20px 20px 48px; }
+  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 14px; margin: 0 0 10px; }
+  .muted { color: var(--ink-2); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+  #conn { margin-left: auto; }
+
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .tile, .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .tile .label { color: var(--ink-2); font-size: 12px; }
+  .tile .value { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; }
+  .tile .note { color: var(--ink-2); font-size: 12px; min-height: 17px; }
+
+  .panel { margin-bottom: 14px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; margin-bottom: 12px; color: var(--ink-2); font-size: 12px; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+
+  /* One square per car. */
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, 14px); gap: 2px; }
+  .cell, .swatch { width: 14px; height: 14px; border-radius: 3px; display: inline-block; flex: none; }
+  .cell { cursor: pointer; font: 700 10px/14px system-ui, sans-serif; text-align: center; color: var(--on-critical); }
+  .b0 { background: var(--b0); } .b1 { background: var(--b1); } .b2 { background: var(--b2); }
+  .b3 { background: var(--b3); } .b4 { background: var(--b4); }
+  .unknown { background: var(--line); }
+  .alert { background: var(--critical); }
+  .alert::before { content: "!"; }
+  .swatch.alert { font: 700 10px/14px system-ui, sans-serif; text-align: center; color: var(--on-critical); }
+  /* Offline cars are hollow, so they differ in shape as well as colour. */
+  .offline { background: transparent; border: 1.5px dashed var(--ink-2); }
+  .offline::before { content: none; }
+  .cell:hover, .cell.selected { outline: 2px solid var(--ink); outline-offset: 1px; }
+
+  #tip { position: fixed; z-index: 10; pointer-events: none; display: none; min-width: 190px;
+         background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 6px;
+         padding: 8px 10px; box-shadow: 0 4px 14px rgba(0,0,0,.18); font-size: 12.5px; }
+  #tip .row, #detail .row { display: flex; justify-content: space-between; gap: 16px; }
+  #tip .row span:first-child, #detail .row span:first-child { color: var(--ink-2); }
+
+  .cols { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 14px; }
+  @media (max-width: 800px) { .cols { grid-template-columns: 1fr; } }
+  #alerts { list-style: none; margin: 0; padding: 0; max-height: 300px; overflow: auto; }
+  #alerts li { display: grid; grid-template-columns: 70px 120px 1fr auto; gap: 10px; padding: 5px 0;
+               border-bottom: 1px solid var(--line); align-items: baseline; }
+  #alerts li:last-child { border-bottom: 0; }
+  .badge { display: inline-flex; align-items: center; gap: 5px; }
+  .badge i { font-style: normal; width: 14px; height: 14px; border-radius: 3px; background: var(--critical);
+             color: var(--on-critical); font: 700 10px/14px system-ui, sans-serif; text-align: center; }
+
+  details summary { cursor: pointer; font-weight: 600; }
+  .scroll { max-height: 420px; overflow: auto; margin-top: 10px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 4px 10px 4px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--ink-2); font-weight: 500; font-size: 12px; position: sticky; top: 0; background: var(--surface); }
+  td.num, th.num { text-align: right; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Pitwall</h1>
+    <span class="muted">live fleet telemetry · namespace <span id="ns" class="mono">…</span></span>
+    <span id="conn" class="muted" role="status">connecting…</span>
+  </header>
+
+  <section class="tiles" aria-label="Fleet summary">
+    <div class="tile"><div class="label">Cars</div><div class="value" id="s-cars">–</div><div class="note" id="s-online">&nbsp;</div></div>
+    <div class="tile"><div class="label">Events per second</div><div class="value" id="s-eps">–</div><div class="note">applied by the processors</div></div>
+    <div class="tile"><div class="label">Processor lag</div><div class="value" id="s-lag">–</div><div class="note" id="s-lag-note">&nbsp;</div></div>
+    <div class="tile"><div class="label">Processors</div><div class="value" id="s-procs">–</div><div class="note" id="s-procs-note">&nbsp;</div></div>
+    <div class="tile"><div class="label">Alerts raised</div><div class="value" id="s-alerts">–</div><div class="note" id="s-active">&nbsp;</div></div>
+  </section>
+
+  <section class="panel">
+    <h2>Every car, coloured by battery level</h2>
+    <div class="legend" aria-hidden="true">
+      <span>Battery:</span>
+      <span><i class="swatch b0"></i>0–20%</span>
+      <span><i class="swatch b1"></i>20–40%</span>
+      <span><i class="swatch b2"></i>40–60%</span>
+      <span><i class="swatch b3"></i>60–80%</span>
+      <span><i class="swatch b4"></i>80–100%</span>
+      <span><i class="swatch alert">!</i>alert active</span>
+      <span><i class="swatch offline"></i>offline (silent for 30s)</span>
+    </div>
+    <div id="grid"></div>
+    <p class="muted" id="empty">No cars yet. Start the simulator and they appear here.</p>
+  </section>
+
+  <div class="cols">
+    <section class="panel">
+      <h2>Alerts, newest first</h2>
+      <ul id="alerts"></ul>
+      <p class="muted" id="no-alerts">No alerts yet.</p>
+    </section>
+    <section class="panel">
+      <h2>Selected car</h2>
+      <div id="detail" class="muted">Click a square to see one car.</div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <details id="table-wrap">
+      <summary>Table view of every car</summary>
+      <div class="scroll">
+        <table>
+          <thead><tr>
+            <th>VIN</th><th>Status</th><th class="num">Battery</th><th class="num">Temp</th>
+            <th class="num">Speed</th><th>Charging</th><th class="num">Events applied</th><th class="num">Last seen</th>
+          </tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+    </details>
+  </section>
+</main>
+<div id="tip"></div>
+
+<script>
+// The page opens one long-lived connection to /api/stream. Once a second the
+// API pushes the whole fleet, and the page redraws from that snapshot.
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => Number(n).toLocaleString("en-US");
+const one = (v, unit) => (v == null ? "–" : v.toFixed(1) + unit);
+
+let cars = [];          // latest snapshot
+let byVin = new Map();
+let selected = null;    // VIN of the clicked car
+let hovered = null;     // VIN under the mouse
+const cells = new Map(); // VIN -> grid square
+
+const RULES = { overheat: ["Overheat", "°C"], low_battery: ["Low battery", "%"] };
+
+function hasAlert(c) { return c.overheat_active || c.low_battery_active; }
+
+function statusText(c) {
+  if (!c.online) return "Offline";
+  const parts = [];
+  if (c.overheat_active) parts.push("Overheat");
+  if (c.low_battery_active) parts.push("Low battery");
+  return parts.length ? "Alert: " + parts.join(", ") : "OK";
+}
+
+function cellClass(c) {
+  if (!c.online) return "cell offline";
+  if (hasAlert(c)) return "cell alert";
+  if (c.soc == null) return "cell unknown";
+  return "cell b" + Math.min(4, Math.floor(c.soc / 20));
+}
+
+function charging(c) { return c.charge_state === "DetailedChargeStateCharging" ? "Charging" : "Not charging"; }
+
+function lastSeen(c) {
+  const secs = Math.max(0, Math.round((Date.now() - c.last_created_ms) / 1000));
+  return secs < 90 ? secs + "s ago" : Math.round(secs / 60) + " min ago";
+}
+
+// Builds "label: value" rows. Uses textContent throughout, so nothing that
+// came from Kafka is ever treated as HTML.
+function rows(target, pairs) {
+  target.replaceChildren(...pairs.map(([k, v]) => {
+    const row = document.createElement("div"); row.className = "row";
+    const a = document.createElement("span"); a.textContent = k;
+    const b = document.createElement("span"); b.textContent = v;
+    row.append(a, b); return row;
+  }));
+}
+
+function carPairs(c) {
+  return [
+    ["VIN", c.vin], ["Status", statusText(c)], ["Battery", one(c.soc, "%")],
+    ["Hottest module", one(c.temp_max, "°C")], ["Speed", one(c.speed, " km/h")],
+    ["Charging", charging(c)], ["Last seen", lastSeen(c)],
+    ["Events applied", fmt(c.applied)], ["Partition", String(c.partition)], ["Updated by", c.updated_by || "–"],
+  ];
+}
+
+function drawGrid() {
+  const grid = $("grid");
+  $("empty").hidden = cars.length > 0;
+  for (const c of cars) {
+    let el = cells.get(c.vin);
+    if (!el) {
+      el = document.createElement("div");
+      el.dataset.vin = c.vin;
+      cells.set(c.vin, el);
+      grid.append(el);
+    }
+    const cls = cellClass(c) + (c.vin === selected ? " selected" : "");
+    if (el.className !== cls) el.className = cls;
+  }
+}
+
+function drawStats(s) {
+  $("ns").textContent = s.namespace;
+  $("s-cars").textContent = fmt(s.cars);
+  $("s-online").textContent = fmt(s.online) + " online";
+  $("s-eps").textContent = fmt(Math.round(s.events_per_sec));
+  $("s-lag").textContent = fmt(s.lag);
+  $("s-lag-note").textContent = s.lag === 0 ? "caught up" : "messages waiting to be processed";
+  $("s-procs").textContent = fmt(s.processors);
+  $("s-procs-note").textContent = s.processors === 0 ? "none running" : "sharing 6 partitions";
+  $("s-alerts").textContent = fmt(s.alerts_total);
+  $("s-active").textContent = fmt(cars.filter(hasAlert).length) + " cars in alert now";
+}
+
+function drawAlerts(alerts) {
+  $("no-alerts").hidden = alerts.length > 0;
+  $("alerts").replaceChildren(...alerts.map((a) => {
+    const [label, unit] = RULES[a.rule] || [a.rule, ""];
+    const li = document.createElement("li");
+    const time = document.createElement("span"); time.className = "muted";
+    time.textContent = new Date(a.created_ms).toLocaleTimeString("en-GB");
+    const badge = document.createElement("span"); badge.className = "badge";
+    const icon = document.createElement("i"); icon.textContent = "!";
+    badge.append(icon, label);
+    const vin = document.createElement("span"); vin.className = "mono"; vin.textContent = a.vin;
+    // Two decimals, so a battery at 9.96% does not show as "10.0%".
+    const val = document.createElement("span"); val.textContent = a.value.toFixed(2) + unit;
+    li.append(time, badge, vin, val);
+    return li;
+  }));
+}
+
+function drawDetail() {
+  const c = selected && byVin.get(selected);
+  if (c) { $("detail").className = ""; rows($("detail"), carPairs(c)); }
+}
+
+function drawTable() {
+  if (!$("table-wrap").open) return; // only build 1,000 rows when someone is looking
+  $("rows").replaceChildren(...cars.map((c) => {
+    const tr = document.createElement("tr");
+    const cell = (text, num) => { const td = document.createElement("td"); td.textContent = text; if (num) td.className = "num"; return td; };
+    tr.append(cell(c.vin), cell(statusText(c)), cell(one(c.soc, "%"), true), cell(one(c.temp_max, "°C"), true),
+              cell(one(c.speed, " km/h"), true), cell(charging(c)), cell(fmt(c.applied), true), cell(lastSeen(c), true));
+    tr.firstChild.className = "mono";
+    return tr;
+  }));
+}
+
+function drawTip() {
+  const c = hovered && byVin.get(hovered);
+  if (c) rows($("tip"), carPairs(c).slice(0, 7));
+}
+
+function draw(snapshot) {
+  cars = snapshot.cars || [];
+  byVin = new Map(cars.map((c) => [c.vin, c]));
+  drawGrid(); drawStats(snapshot.stats); drawAlerts(snapshot.alerts || []);
+  drawDetail(); drawTable(); drawTip();
+}
+
+// Hover shows a tooltip; click pins the car in the "Selected car" panel.
+$("grid").addEventListener("mousemove", (e) => {
+  const vin = e.target.dataset && e.target.dataset.vin;
+  const tip = $("tip");
+  if (!vin) { hovered = null; tip.style.display = "none"; return; }
+  hovered = vin; drawTip();
+  tip.style.display = "block";
+  const pad = 14, w = tip.offsetWidth, h = tip.offsetHeight;
+  tip.style.left = Math.min(e.clientX + pad, window.innerWidth - w - 8) + "px";
+  tip.style.top = (e.clientY + pad + h > window.innerHeight ? e.clientY - h - pad : e.clientY + pad) + "px";
+});
+$("grid").addEventListener("mouseleave", () => { hovered = null; $("tip").style.display = "none"; });
+$("grid").addEventListener("click", (e) => {
+  const vin = e.target.dataset && e.target.dataset.vin;
+  if (!vin) return;
+  selected = vin; drawGrid(); drawDetail();
+});
+$("table-wrap").addEventListener("toggle", drawTable);
+
+const stream = new EventSource("/api/stream");
+stream.onopen = () => { $("conn").textContent = "live"; };
+stream.onmessage = (e) => { $("conn").textContent = "live"; draw(JSON.parse(e.data)); };
+stream.onerror = () => { $("conn").textContent = "connection lost, retrying…"; };
+</script>
+</body>
+</html>
