@@ -19,8 +19,9 @@ func NewKafkaPublisher(brokers []string, topic string) (*KafkaPublisher, error) 
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		// Wait until every in-sync copy of the partition has the message
-		// before calling it confirmed. With one broker that is one copy, but
-		// the setting is what makes "confirmed" mean "durable".
+		// before calling it confirmed. The topics require two of the three
+		// brokers to be in sync, so "confirmed" means at least two brokers
+		// hold the message.
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		// Idempotence is on by default in this client, and left on: if the
 		// client retries a send after a network blip, Kafka recognises the

@@ -33,7 +33,7 @@ fresh_start() {
 start_sim() {
   say "Starting ${CARS:-1000} simulated cars for ${DURATION:-90s}"
   bin/simulator --cars "${CARS:-1000}" --rate "${RATE:-1}" --duration "${DURATION:-90s}" \
-    --report "$REPORT" >"$SIM_LOG" 2>&1 &
+    --drain-timeout "${DRAIN:-30s}" --report "$REPORT" >"$SIM_LOG" 2>&1 &
   SIM_PID=$!
 }
 
@@ -58,7 +58,7 @@ show_stats() {
 # Compare what the cars sent with what the processors applied.
 run_verify() {
   say "Verifying: every acknowledged message applied exactly once?"
-  bin/verify --report "$REPORT" --api "$API"
+  bin/verify --report "$REPORT" --api "$API" --timeout "${VERIFY_TIMEOUT:-120s}"
 }
 
 finish() {

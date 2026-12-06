@@ -39,6 +39,10 @@ func NewFeed(store *Store, brokers []string, ns string) (*Feed, error) {
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumeTopics(f.twinsTopic, f.alertsTopic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+		// The processor writes twins and alerts inside Kafka transactions.
+		// "Read committed" means: only show me records whose transaction
+		// committed. Records from a cancelled transaction never appear.
+		kgo.FetchIsolationLevel(kgo.ReadCommitted()),
 	)
 	if err != nil {
 		return nil, err
