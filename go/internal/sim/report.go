@@ -10,6 +10,8 @@ import (
 type CarReport struct {
 	Acked   int `json:"acked"`   // messages a gateway confirmed
 	Unacked int `json:"unacked"` // messages still unconfirmed when the run ended
+	// AckedSum is a fingerprint of exactly which messages were confirmed.
+	AckedSum uint64 `json:"acked_sum"`
 }
 
 // Report is what the simulator writes at the end of a run. The verify command
@@ -24,7 +26,7 @@ type Report struct {
 func BuildReport(boxes map[string]*Outbox) Report {
 	r := Report{Cars: make(map[string]CarReport, len(boxes))}
 	for vin, box := range boxes {
-		c := CarReport{Acked: box.Acked(), Unacked: box.Len()}
+		c := CarReport{Acked: box.Acked(), Unacked: box.Len(), AckedSum: box.AckedSum()}
 		r.Cars[vin] = c
 		r.TotalAcked += c.Acked
 		r.TotalUnacked += c.Unacked

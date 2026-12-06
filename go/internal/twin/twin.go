@@ -11,6 +11,7 @@ type Twin struct {
 	Partition        int32    `json:"partition"`
 	LastCreatedMs    int64    `json:"last_created_ms"`
 	Applied          uint64   `json:"applied"`
+	AppliedSum       uint64   `json:"applied_sum"` // fingerprint of exactly which events were applied
 	Soc              *float64 `json:"soc"`
 	Lat              *float64 `json:"lat"`
 	Lon              *float64 `json:"lon"`

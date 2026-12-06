@@ -85,3 +85,32 @@ func TestAckUnknownOrRepeated(t *testing.T) {
 		t.Errorf("Acked() = %d, want 1", o.Acked())
 	}
 }
+
+// The outbox keeps a fingerprint of exactly which messages were acknowledged:
+// the wrapping sum of a scrambled version of each message ID.
+func TestAckedSumFingerprintsTheAckedSet(t *testing.T) {
+	o := NewOutbox()
+	for _, ms := range []int64{1000, 2000, 3000} {
+		o.Add(msg(ms))
+		o.Ack(ms)
+	}
+	if got, want := o.AckedSum(), uint64(7533360924822610291); got != want {
+		t.Fatalf("AckedSum() = %d, want %d", got, want)
+	}
+
+	o.Ack(1000) // a repeated ack
+	o.Ack(9999) // an ack for a message that was never sent
+	if got, want := o.AckedSum(), uint64(7533360924822610291); got != want {
+		t.Errorf("AckedSum() changed to %d after a repeated or unknown ack", got)
+	}
+}
+
+func TestReportCarriesTheFingerprint(t *testing.T) {
+	o := NewOutbox()
+	o.Add(msg(1000))
+	o.Ack(1000)
+	r := BuildReport(map[string]*Outbox{"SIM00000000000001": o})
+	if got := r.Cars["SIM00000000000001"].AckedSum; got != wire.MixID(1000) {
+		t.Errorf("report acked_sum = %d, want %d", got, wire.MixID(1000))
+	}
+}

@@ -5,25 +5,33 @@
 //! 1. Ask Kafka for the next telemetry message.
 //! 2. If Kafka changed which partitions we own, deal with that first.
 //! 3. Apply the message to the car's twin (see `twin.rs`).
-//! 4. About once a second, write out the batch: alerts, then twins, then
-//!    commit how far we have read. The order is what makes a crash safe.
+//! 4. About once a second, commit the batch. For each partition, one Kafka
+//!    transaction carries the new alerts, the changed twins and the new read
+//!    position. Either all three happen or none do.
+//!
+//! If anything goes wrong while committing, the processor exits. Docker
+//! restarts it and it rebuilds its state from what Kafka has committed. There
+//! is deliberately no in-place repair: one recovery path, used for everything.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prost::Message as _;
-use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer, ConsumerContext, Rebalance};
+use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext, Rebalance};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
-use rdkafka::message::{DeliveryResult, Message};
-use rdkafka::producer::{BaseProducer, BaseRecord, Producer, ProducerContext};
+use rdkafka::message::Message;
+use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use rdkafka::{ClientConfig, ClientContext, Offset, TopicPartitionList};
 
 use crate::batch::Batch;
 use crate::metrics::Metrics;
 use crate::pb;
 use crate::twin::{reading_from_payload, Applied, Reading, Twin};
+
+/// How long to wait for Kafka on any one transaction step.
+const TXN_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ---------------------------------------------------------------------------
 // Decoding. Pure functions, unit tested below.
@@ -70,7 +78,7 @@ pub struct Config {
     pub telemetry_topic: Option<String>,
     /// A name for this processor, written into every twin it updates.
     pub processor_id: String,
-    /// How often the batch is written out.
+    /// How often the batch is committed.
     pub flush_interval: Duration,
 }
 
@@ -89,6 +97,13 @@ impl Config {
     }
     pub fn group(&self) -> String {
         format!("{}-processor", self.namespace)
+    }
+    /// The transactional identity for one partition. It belongs to the
+    /// partition, not to a processor: whichever processor owns partition 3
+    /// writes as `<namespace>-processor-3`. When ownership moves, the new
+    /// owner claims the identity and Kafka locks the previous holder out.
+    pub fn transactional_id(&self, partition: i32) -> String {
+        format!("{}-processor-{}", self.namespace, partition)
     }
 }
 
@@ -131,23 +146,6 @@ impl ConsumerContext for ConsumerCtx {
     }
 }
 
-/// Counts writes Kafka refused, so a flush can tell whether everything it
-/// sent was really stored.
-struct ProducerCtx {
-    failed: Arc<AtomicU64>,
-}
-
-impl ClientContext for ProducerCtx {}
-
-impl ProducerContext for ProducerCtx {
-    type DeliveryOpaque = ();
-    fn delivery(&self, result: &DeliveryResult<'_>, _: ()) {
-        if result.is_err() {
-            self.failed.fetch_add(1, Relaxed);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The processor
 // ---------------------------------------------------------------------------
@@ -155,16 +153,15 @@ impl ProducerContext for ProducerCtx {
 pub struct Processor {
     cfg: Config,
     consumer: BaseConsumer<ConsumerCtx>,
-    producer: BaseProducer<ProducerCtx>,
     events: Arc<Mutex<VecDeque<RebalanceEvent>>>,
-    failed_writes: Arc<AtomicU64>,
+    /// One transactional producer per partition we own.
+    producers: HashMap<i32, BaseProducer>,
     /// Twins for the partitions we currently own: partition, then VIN.
     /// A partition is in this map only after its twins have been restored.
     twins: HashMap<i32, HashMap<String, Twin>>,
     batch: Batch,
     metrics: Arc<Metrics>,
     last_flush: Instant,
-    commit_failures_in_a_row: u32,
 }
 
 impl Processor {
@@ -174,8 +171,7 @@ impl Processor {
             .set("bootstrap.servers", &cfg.brokers)
             .set("group.id", cfg.group())
             .set("client.id", &cfg.processor_id)
-            // We decide when progress is saved (after the batch is written),
-            // so Kafka must not save it for us on a timer.
+            // Progress is saved inside our transactions, never on a timer.
             .set("enable.auto.commit", "false")
             // A brand-new group starts from the oldest message, not the newest.
             .set("auto.offset.reset", "earliest")
@@ -186,18 +182,6 @@ impl Processor {
             .create_with_context(ConsumerCtx { events: events.clone() })
             .map_err(|e| format!("creating consumer: {e}"))?;
 
-        let failed_writes = Arc::new(AtomicU64::new(0));
-        let producer: BaseProducer<ProducerCtx> = ClientConfig::new()
-            .set("bootstrap.servers", &cfg.brokers)
-            .set("client.id", &cfg.processor_id)
-            // Retries can never store a record twice or out of order.
-            .set("enable.idempotence", "true")
-            .set("acks", "all")
-            .set("linger.ms", "5")
-            .set("message.timeout.ms", "30000")
-            .create_with_context(ProducerCtx { failed: failed_writes.clone() })
-            .map_err(|e| format!("creating producer: {e}"))?;
-
         consumer
             .subscribe(&[&cfg.telemetry_topic()])
             .map_err(|e| format!("subscribing to {}: {e}", cfg.telemetry_topic()))?;
@@ -205,14 +189,12 @@ impl Processor {
         Ok(Processor {
             cfg,
             consumer,
-            producer,
             events,
-            failed_writes,
+            producers: HashMap::new(),
             twins: HashMap::new(),
             batch: Batch::new(),
             metrics,
             last_flush: Instant::now(),
-            commit_failures_in_a_row: 0,
         })
     }
 
@@ -248,7 +230,7 @@ impl Processor {
                 self.last_flush = Instant::now();
             }
         }
-        // Asked to stop: write out what we have so the next start has less to redo.
+        // Asked to stop: commit what we have so the next start has less to redo.
         self.flush()
     }
 
@@ -293,11 +275,12 @@ impl Processor {
             match event {
                 None => return Ok(()),
                 Some(RebalanceEvent::Revoked(parts)) => {
-                    // Throw away unwritten work for these partitions. Nothing
-                    // is lost: their offsets were not committed, so the next
-                    // owner starts from the last commit and redoes it.
+                    // Throw away uncommitted work for these partitions.
+                    // Nothing is lost: their offsets were not committed, so
+                    // the next owner starts from the last commit and redoes it.
                     self.batch.discard_partitions(&parts);
                     for p in &parts {
+                        self.producers.remove(p);
                         if let Some(cars) = self.twins.remove(p) {
                             self.metrics.twins.fetch_sub(cars.len() as i64, Relaxed);
                         }
@@ -306,6 +289,14 @@ impl Processor {
                 }
                 Some(RebalanceEvent::Assigned(parts)) => {
                     let started = Instant::now();
+                    // Order matters. Claim each partition's transactional
+                    // identity first: that locks out the previous owner and
+                    // cancels any transaction it left half-finished. Only
+                    // then is "everything committed" a fixed thing to read.
+                    for p in &parts {
+                        let producer = self.claim(*p)?;
+                        self.producers.insert(*p, producer);
+                    }
                     let restored = self.restore(&parts)?;
                     let mut count = 0;
                     for (p, cars) in restored {
@@ -324,8 +315,30 @@ impl Processor {
         }
     }
 
+    /// Creates the transactional producer for one partition and registers it
+    /// with Kafka. Registering is what "fences" the previous owner: Kafka
+    /// raises a number called the producer epoch for this identity and from then
+    /// on refuses every write from a producer still holding the old epoch. A processor
+    /// that was frozen and wakes up later (a "zombie") cannot commit anything.
+    fn claim(&self, partition: i32) -> Result<BaseProducer, String> {
+        let producer: BaseProducer = ClientConfig::new()
+            .set("bootstrap.servers", &self.cfg.brokers)
+            .set("client.id", &self.cfg.processor_id)
+            .set("transactional.id", self.cfg.transactional_id(partition))
+            // If we die mid-transaction, Kafka cancels it after this long.
+            .set("transaction.timeout.ms", "15000")
+            .set("message.timeout.ms", "15000")
+            .set("linger.ms", "5")
+            .create()
+            .map_err(|e| format!("creating producer for partition {partition}: {e}"))?;
+        producer
+            .init_transactions(TXN_STEP_TIMEOUT)
+            .map_err(|e| format!("claiming partition {partition}: {e}"))?;
+        Ok(producer)
+    }
+
     /// Rebuilds the twins for some partitions by reading the twins topic from
-    /// the start. The topic holds every version ever written, in order, so
+    /// the start. The topic holds every committed version, in order, so
     /// keeping the last one seen per VIN gives the latest state.
     ///
     /// This is the same code whether the processor just started, restarted
@@ -342,49 +355,49 @@ impl Processor {
             .set("bootstrap.servers", &self.cfg.brokers)
             .set("group.id", format!("{}-restore-{}", self.cfg.namespace, self.cfg.processor_id))
             .set("enable.auto.commit", "false")
-            .set("enable.partition.eof", "false")
+            // Only see twins from transactions that committed. Twins from a
+            // cancelled transaction are skipped as if never written.
+            .set("isolation.level", "read_committed")
+            // Ask to be told when the end of each partition is reached.
+            .set("enable.partition.eof", "true")
             .create()
             .map_err(|e| format!("creating restore consumer: {e}"))?;
 
-        // For each partition, note where its log ends right now. Reading up
-        // to that point is enough: nobody else writes twins for a partition
-        // we own.
-        let mut ends: HashMap<i32, i64> = HashMap::new();
         let mut tpl = TopicPartitionList::new();
         for p in parts {
-            let (low, high) = reader
-                .fetch_watermarks(&topic, *p, Duration::from_secs(10))
-                .map_err(|e| format!("reading end of {topic}[{p}]: {e}"))?;
-            if high > low {
-                ends.insert(*p, high);
-                tpl.add_partition_offset(&topic, *p, Offset::Beginning)
-                    .map_err(|e| format!("restore assignment: {e}"))?;
-            }
-        }
-        if ends.is_empty() {
-            return Ok(out); // nothing has ever been written for these partitions
+            tpl.add_partition_offset(&topic, *p, Offset::Beginning)
+                .map_err(|e| format!("restore assignment: {e}"))?;
         }
         reader.assign(&tpl).map_err(|e| format!("restore assign: {e}"))?;
 
+        // Read every partition to its end. Nobody else can be writing twins
+        // for these partitions (we hold their identities), so the end is fixed.
+        let mut unfinished: HashSet<i32> = parts.iter().copied().collect();
         let mut quiet_since = Instant::now();
-        while !ends.is_empty() {
+        while !unfinished.is_empty() {
             match reader.poll(Duration::from_millis(500)) {
                 Some(Ok(m)) => {
                     quiet_since = Instant::now();
-                    let p = m.partition();
                     if let Some(twin) = decode_twin_record(m.payload()) {
-                        if let Some(cars) = out.get_mut(&p) {
+                        if let Some(cars) = out.get_mut(&m.partition()) {
                             cars.insert(twin.vin.clone(), twin);
                         }
                     }
-                    if ends.get(&p).is_some_and(|end| m.offset() + 1 >= *end) {
-                        ends.remove(&p);
-                    }
                 }
-                Some(Err(e)) => return Err(format!("restoring twins: {e}")),
+                Some(Err(KafkaError::PartitionEOF(p))) => {
+                    unfinished.remove(&p);
+                }
+                Some(Err(e)) => {
+                    if restore_error_is_fatal(&e) {
+                        return Err(format!("restoring twins: {e}"));
+                    }
+                    // A connection hiccup. The client retries by itself; if it
+                    // never recovers, the stall check below ends the restore.
+                    eprintln!("[{}] restore: {e} (carrying on)", self.cfg.processor_id);
+                }
                 None => {
-                    if quiet_since.elapsed() > Duration::from_secs(30) {
-                        return Err(format!("restore stalled; partitions not finished: {:?}", ends.keys()));
+                    if quiet_since.elapsed() > Duration::from_secs(60) {
+                        return Err(format!("restore stalled; partitions not finished: {unfinished:?}"));
                     }
                 }
             }
@@ -392,94 +405,127 @@ impl Processor {
         Ok(out)
     }
 
-    /// Writes the batch out. THE ORDER MATTERS:
-    ///
-    /// 1. alerts, and wait until Kafka has them;
-    /// 2. twins, and wait until Kafka has them;
-    /// 3. commit the offsets.
-    ///
-    /// A twin remembers "this alert was already raised". If the twin reached
-    /// Kafka before its alert and we crashed in between, the restored twin
-    /// would say "already raised" and the alert would never be sent. So the
-    /// alert goes first.
-    ///
-    /// Committing last means a crash can only make us redo work, never skip
-    /// it. Redone messages are recognised as duplicates by their timestamp.
+    /// Commits the batch, one transaction per partition.
     fn flush(&mut self) -> Result<(), String> {
-        if self.batch.is_empty() {
-            return Ok(());
+        for partition in self.batch.partitions() {
+            self.commit_partition(partition)?;
         }
+        self.batch.clear();
+        Ok(())
+    }
 
-        let alerts_topic = self.cfg.alerts_topic();
-        for (partition, alert) in self.batch.alerts() {
-            let json = serde_json::to_vec(&alert).map_err(|e| e.to_string())?;
-            self.send(&alerts_topic, partition, &alert.vin, &json)?;
-        }
-        self.wait_for_writes("alerts")?;
+    /// Commits one partition's work as a single Kafka transaction:
+    ///
+    ///   - the alerts raised,
+    ///   - the newest version of each twin that changed,
+    ///   - the offset to resume reading from.
+    ///
+    /// Kafka applies all three together or none of them. So there is no
+    /// moment where a twin says "alert already raised" but the alert is
+    /// missing, or where the read position has moved past events whose
+    /// results were never stored.
+    ///
+    /// Any failure is returned as an error and ends the process. The most
+    /// important one is being fenced: another processor now owns this
+    /// partition, and Kafka refuses our transaction. Restarting is the right
+    /// reaction, because our in-memory twins are no longer the truth.
+    fn commit_partition(&self, partition: i32) -> Result<(), String> {
+        let Some(next) = self.batch.next_offset(partition) else { return Ok(()) };
+        let producer = self
+            .producers
+            .get(&partition)
+            .ok_or_else(|| format!("no producer for partition {partition}"))?;
+        let step = |what: &str, e: KafkaError| format!("partition {partition}: {what}: {e}");
 
-        let twins_topic = self.cfg.twins_topic();
-        for twin in self.batch.dirty_twins() {
-            let json = serde_json::to_vec(&twin).map_err(|e| e.to_string())?;
-            // Same partition number as the telemetry came from, chosen
-            // explicitly. That way restore knows exactly where to look.
-            self.send(&twins_topic, twin.partition, &twin.vin, &json)?;
-        }
-        self.wait_for_writes("twins")?;
+        producer.begin_transaction().map_err(|e| step("begin transaction", e))?;
 
-        let mut offsets = TopicPartitionList::new();
-        let telemetry_topic = self.cfg.telemetry_topic();
-        for (partition, next) in self.batch.next_offsets() {
+        let result = (|| -> Result<(), String> {
+            let alerts_topic = self.cfg.alerts_topic();
+            for alert in self.batch.alerts_for(partition) {
+                let json = serde_json::to_vec(&alert).map_err(|e| e.to_string())?;
+                send(producer, &alerts_topic, partition, &alert.vin, &json)?;
+            }
+            // Twins go to the same partition number as their telemetry,
+            // chosen explicitly, so restore knows exactly where to look.
+            let twins_topic = self.cfg.twins_topic();
+            for twin in self.batch.twins_for(partition) {
+                let json = serde_json::to_vec(&twin).map_err(|e| e.to_string())?;
+                send(producer, &twins_topic, partition, &twin.vin, &json)?;
+            }
+
+            let mut offsets = TopicPartitionList::new();
             offsets
-                .add_partition_offset(&telemetry_topic, partition, Offset::Offset(next))
-                .map_err(|e| format!("building commit: {e}"))?;
-        }
-        match self.consumer.commit(&offsets, CommitMode::Sync) {
+                .add_partition_offset(&self.cfg.telemetry_topic(), partition, Offset::Offset(next))
+                .map_err(|e| step("building offsets", e))?;
+            // The read position goes into the same transaction. It carries our
+            // membership number in the consumer group (the "generation"),
+            // which goes up at every rebalance. This is a second lock: if we
+            // lost this partition in a rebalance, Kafka rejects the
+            // transaction here even if the new owner has not yet claimed
+            // the partition's identity.
+            let group = self
+                .consumer
+                .group_metadata()
+                .ok_or_else(|| format!("partition {partition}: not a member of the consumer group"))?;
+            producer
+                .send_offsets_to_transaction(&offsets, &group, TXN_STEP_TIMEOUT)
+                .map_err(|e| step("adding offsets to transaction", e))?;
+            producer.commit_transaction(TXN_STEP_TIMEOUT).map_err(|e| step("commit transaction", e))
+        })();
+
+        match result {
             Ok(()) => {
-                self.commit_failures_in_a_row = 0;
-                self.batch.clear();
+                self.metrics.transactions.fetch_add(1, Relaxed);
+                Ok(())
             }
             Err(e) => {
-                // Usually this means a rebalance is under way. Everything is
-                // already written, so nothing is lost: keep the batch and try
-                // again next time. If the partitions are being taken away,
-                // the batch is discarded and the new owner redoes the work.
-                self.metrics.commit_errors.fetch_add(1, Relaxed);
-                self.commit_failures_in_a_row += 1;
-                eprintln!("[{}] commit failed (will retry): {e}", self.cfg.processor_id);
-                if self.commit_failures_in_a_row >= 10 {
-                    return Err(format!("commit failed 10 times in a row: {e}"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Queues one record for sending to an exact partition.
-    fn send(&self, topic: &str, partition: i32, key: &str, payload: &[u8]) -> Result<(), String> {
-        let mut record = BaseRecord::to(topic).partition(partition).key(key).payload(payload);
-        loop {
-            match self.producer.send(record) {
-                Ok(()) => return Ok(()),
-                // The client's outgoing queue is full: let it send some, then retry.
-                Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), r)) => {
-                    self.producer.poll(Duration::from_millis(50));
-                    record = r;
-                }
-                Err((e, _)) => return Err(format!("sending to {topic}: {e}")),
+                // Best effort: tell Kafka to cancel. If we were fenced this
+                // fails too, and that is fine, since the new owner already
+                // cancelled our transaction when it claimed the partition.
+                let _ = producer.abort_transaction(Duration::from_secs(5));
+                Err(e)
             }
         }
     }
+}
 
-    /// Blocks until Kafka has confirmed everything queued so far.
-    fn wait_for_writes(&self, what: &str) -> Result<(), String> {
-        self.producer
-            .flush(Duration::from_secs(60))
-            .map_err(|e| format!("writing {what}: {e}"))?;
-        let failed = self.failed_writes.swap(0, Relaxed);
-        if failed > 0 {
-            return Err(format!("{failed} {what} records were not stored by Kafka"));
+/// Decides whether an error seen while restoring should end the restore.
+///
+/// The Kafka client reports connection trouble (a broker that is down, a name
+/// that does not resolve yet, a request that timed out) as errors, and then
+/// recovers from them by itself by trying another broker. Those must not stop
+/// a restore, or one dead broker would send processors into a restart loop.
+/// Anything else is treated as real.
+pub fn restore_error_is_fatal(e: &KafkaError) -> bool {
+    match e {
+        KafkaError::MessageConsumption(code) | KafkaError::Global(code) => !matches!(
+            code,
+            RDKafkaErrorCode::BrokerTransportFailure
+                | RDKafkaErrorCode::AllBrokersDown
+                | RDKafkaErrorCode::Resolve
+                | RDKafkaErrorCode::OperationTimedOut
+                | RDKafkaErrorCode::RequestTimedOut
+                | RDKafkaErrorCode::NetworkException
+                | RDKafkaErrorCode::LeaderNotAvailable
+                | RDKafkaErrorCode::NotLeaderForPartition
+        ),
+        _ => true,
+    }
+}
+
+/// Queues one record for an exact partition, inside the current transaction.
+fn send(producer: &BaseProducer, topic: &str, partition: i32, key: &str, payload: &[u8]) -> Result<(), String> {
+    let mut record = BaseRecord::to(topic).partition(partition).key(key).payload(payload);
+    loop {
+        match producer.send(record) {
+            Ok(()) => return Ok(()),
+            // The client's outgoing queue is full: let it send some, then retry.
+            Err((KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull), r)) => {
+                producer.poll(Duration::from_millis(50));
+                record = r;
+            }
+            Err((e, _)) => return Err(format!("sending to {topic}[{partition}]: {e}")),
         }
-        Ok(())
     }
 }
 
@@ -532,6 +578,42 @@ mod tests {
         assert_eq!(c.twins_topic(), "pitwall_twins");
         assert_eq!(c.alerts_topic(), "pitwall_alerts");
         assert_eq!(c.group(), "pitwall-processor");
+    }
+
+    #[test]
+    fn transactional_id_belongs_to_the_partition_not_the_processor() {
+        // Two different processors must compute the same identity for the
+        // same partition. That is what lets the new owner lock the old one out.
+        let mut a = config(None);
+        a.processor_id = "processor-1".into();
+        let mut b = config(None);
+        b.processor_id = "processor-2".into();
+        assert_eq!(a.transactional_id(3), "pitwall-processor-3");
+        assert_eq!(a.transactional_id(3), b.transactional_id(3));
+        assert_ne!(a.transactional_id(3), a.transactional_id(4));
+    }
+
+    // While one broker is down, the Kafka client reports "could not connect"
+    // errors that it then recovers from by itself. A restore must not give up
+    // because of those, or a dead broker would make processors restart in a loop.
+    #[test]
+    fn restore_carries_on_through_connection_errors() {
+        for code in [
+            RDKafkaErrorCode::BrokerTransportFailure,
+            RDKafkaErrorCode::AllBrokersDown,
+            RDKafkaErrorCode::Resolve,
+            RDKafkaErrorCode::OperationTimedOut,
+        ] {
+            assert!(!restore_error_is_fatal(&KafkaError::MessageConsumption(code)), "{code:?} should not stop a restore");
+            assert!(!restore_error_is_fatal(&KafkaError::Global(code)), "{code:?} should not stop a restore");
+        }
+    }
+
+    #[test]
+    fn restore_stops_for_real_errors() {
+        assert!(restore_error_is_fatal(&KafkaError::MessageConsumptionFatal(RDKafkaErrorCode::Fatal)));
+        assert!(restore_error_is_fatal(&KafkaError::MessageConsumption(RDKafkaErrorCode::UnknownTopicOrPartition)));
+        assert!(restore_error_is_fatal(&KafkaError::MessageConsumption(RDKafkaErrorCode::OffsetOutOfRange)));
     }
 
     #[test]

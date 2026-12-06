@@ -150,3 +150,26 @@ func TestAlertsNewestFirstAndCapped(t *testing.T) {
 		t.Errorf("Alerts(2) = %+v, want the two newest", got)
 	}
 }
+
+// The API counts any alert ID it sees twice, for as long as it runs. With the
+// processor writing alerts inside transactions this must stay at zero, and
+// verify fails the run if it does not.
+func TestRepeatedAlertIsCountedEvenAfterItLeftTheList(t *testing.T) {
+	s := newTestStore()
+	s.AddAlert(alertAt("A", 1))
+	for i := int64(2); i <= 600; i++ {
+		s.AddAlert(alertAt("A", i)) // pushes alert 1 out of the 500 that are kept for display
+	}
+	if got := s.Stats().DuplicateAlerts; got != 0 {
+		t.Fatalf("duplicate_alerts = %d before any repeat, want 0", got)
+	}
+
+	s.AddAlert(alertAt("A", 1))
+
+	if got := s.Stats().DuplicateAlerts; got != 1 {
+		t.Errorf("duplicate_alerts = %d, want 1", got)
+	}
+	if got := s.Stats().AlertsTotal; got != 600 {
+		t.Errorf("alerts_total = %d, want 600 (a repeat is not a new alert)", got)
+	}
+}

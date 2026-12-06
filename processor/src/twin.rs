@@ -44,7 +44,11 @@ pub fn reading_from_payload(p: &pb::Payload) -> Option<Reading> {
         return None;
     }
     let ts = p.created_at.as_ref()?;
-    let created_ms = ts.seconds * 1000 + i64::from(ts.nanos) / 1_000_000;
+    // Reject timestamps that cannot be turned into milliseconds safely.
+    if !(0..1_000_000_000).contains(&ts.nanos) {
+        return None;
+    }
+    let created_ms = ts.seconds.checked_mul(1000)?.checked_add(i64::from(ts.nanos) / 1_000_000)?;
     if created_ms <= 0 {
         return None;
     }
@@ -76,6 +80,16 @@ pub fn reading_from_payload(p: &pb::Payload) -> Option<Reading> {
     Some(r)
 }
 
+/// Scrambles a message ID (its timestamp in milliseconds) into a well-spread
+/// 64-bit number. This is the splitmix64 finalizer, and it must stay identical
+/// to `MixID` in the Go code (go/internal/wire/wire.go).
+pub fn mix_id(created_ms: i64) -> u64 {
+    let mut z = (created_ms as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// Reads a number however the car chose to send it. Cars may send numbers as
 /// typed values or as text, so both are accepted.
 fn number(v: &pb::value::Value) -> Option<f64> {
@@ -102,6 +116,11 @@ pub struct Twin {
     pub last_created_ms: i64,
     /// How many distinct readings have been applied. Verify checks this.
     pub applied: u64,
+    /// A fingerprint of exactly which readings were applied: the wrapping sum
+    /// of `mix_id` over their timestamps. Verify compares it with the same
+    /// sum kept by the simulator, which catches "right count, wrong events".
+    #[serde(default)]
+    pub applied_sum: u64,
     pub soc: Option<f64>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
@@ -121,7 +140,7 @@ pub struct Twin {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Alert {
     /// `<vin>:<rule>:<created_ms>`. The same event always gets the same ID,
-    /// so if a crash makes us emit it twice, readers can spot the repeat.
+    /// so a reader can recognise a repeat if it ever sees one.
     pub id: String,
     pub vin: String,
     /// `"overheat"` or `"low_battery"`.
@@ -147,6 +166,7 @@ impl Twin {
             partition,
             last_created_ms: 0,
             applied: 0,
+            applied_sum: 0,
             soc: None,
             lat: None,
             lon: None,
@@ -163,16 +183,17 @@ impl Twin {
 
     /// Applies one reading.
     ///
-    /// The duplicate check is what makes reprocessing safe. After a crash the
-    /// processor rereads some messages it had already handled; because each
-    /// car's timestamps only go up, "not newer than what I have" means "seen
-    /// it", and the reading is ignored.
+    /// The duplicate check handles a car sending the same message twice, which
+    /// happens when a gateway dies after storing a message but before
+    /// acknowledging it. Because each car's timestamps only go up, "not newer
+    /// than what I have" means "seen it", and the reading is ignored.
     pub fn apply(&mut self, r: &Reading, processor_id: &str) -> Applied {
         if r.created_ms <= self.last_created_ms {
             return Applied::Duplicate;
         }
         self.last_created_ms = r.created_ms;
         self.applied += 1;
+        self.applied_sum = self.applied_sum.wrapping_add(mix_id(r.created_ms));
         self.updated_by = processor_id.to_string();
 
         // Fields the message carried overwrite; the rest keep their value.
@@ -483,6 +504,23 @@ mod tests {
     }
 
     #[test]
+    fn reading_rejects_impossible_timestamps() {
+        // A timestamp too large to turn into milliseconds, or with a broken
+        // nanosecond part, is rejected instead of wrapping into nonsense.
+        let mut huge = payload(vec![]);
+        huge.created_at = Some(prost_types::Timestamp { seconds: i64::MAX, nanos: 0 });
+        assert!(reading_from_payload(&huge).is_none());
+
+        let mut negative_nanos = payload(vec![]);
+        negative_nanos.created_at = Some(prost_types::Timestamp { seconds: 1_765_000_000, nanos: -1 });
+        assert!(reading_from_payload(&negative_nanos).is_none());
+
+        let mut too_many_nanos = payload(vec![]);
+        too_many_nanos.created_at = Some(prost_types::Timestamp { seconds: 1_765_000_000, nanos: 1_000_000_000 });
+        assert!(reading_from_payload(&too_many_nanos).is_none());
+    }
+
+    #[test]
     fn twin_json_round_trips_with_exact_field_names() {
         let mut t = Twin::new(VIN, 4);
         t.apply(&Reading { soc: Some(41.5), temp_max: Some(63.1), ..reading(1000) }, "p1");
@@ -498,6 +536,41 @@ mod tests {
         }
         let back: Twin = serde_json::from_str(&json).unwrap();
         assert_eq!(back, t);
+    }
+
+    #[test]
+    fn mix_id_matches_the_go_simulator() {
+        // The same values are asserted in go/internal/wire/wire_test.go.
+        assert_eq!(mix_id(1_765_000_000_123), 1_026_581_148_974_659_153);
+        assert_eq!(mix_id(1), 10_451_216_379_200_822_465);
+    }
+
+    #[test]
+    fn applied_sum_fingerprints_exactly_the_applied_events() {
+        let mut t = Twin::new(VIN, 0);
+        for ms in [1000, 2000, 3000] {
+            t.apply(&soc(ms, 50.0), "p1");
+        }
+        assert_eq!(t.applied_sum, 7_533_360_924_822_610_291);
+
+        // A duplicate changes neither the count nor the fingerprint.
+        t.apply(&soc(2000, 50.0), "p1");
+        assert_eq!(t.applied, 3);
+        assert_eq!(t.applied_sum, 7_533_360_924_822_610_291);
+    }
+
+    #[test]
+    fn applied_sum_is_in_the_json_and_optional_when_reading() {
+        let mut t = Twin::new(VIN, 0);
+        t.apply(&soc(1000, 50.0), "p1");
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(json.contains("\"applied_sum\""), "{json}");
+
+        // A twin written before the fingerprint existed still loads.
+        let old = json.replace(&format!("\"applied_sum\":{},", t.applied_sum), "");
+        assert!(!old.contains("applied_sum"), "test setup: field was not removed from {old}");
+        let back: Twin = serde_json::from_str(&old).unwrap();
+        assert_eq!(back.applied_sum, 0);
     }
 
     #[test]

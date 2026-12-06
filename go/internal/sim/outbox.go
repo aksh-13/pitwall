@@ -16,9 +16,10 @@ import (
 //
 // It is safe for concurrent use: one goroutine adds while another acks.
 type Outbox struct {
-	mu      sync.Mutex
-	pending []*protos.Payload // oldest first
-	acked   int
+	mu       sync.Mutex
+	pending  []*protos.Payload // oldest first
+	acked    int
+	ackedSum uint64 // fingerprint of exactly which messages were acknowledged
 }
 
 func NewOutbox() *Outbox { return &Outbox{} }
@@ -39,6 +40,7 @@ func (o *Outbox) Ack(createdMs int64) bool {
 		if wire.CreatedMs(p) == createdMs {
 			o.pending = append(o.pending[:i], o.pending[i+1:]...)
 			o.acked++
+			o.ackedSum += wire.MixID(createdMs) // wraps around on overflow, on purpose
 			return true
 		}
 	}
@@ -71,4 +73,12 @@ func (o *Outbox) Acked() int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.acked
+}
+
+// AckedSum is a fingerprint of exactly which messages have been acknowledged.
+// See wire.MixID.
+func (o *Outbox) AckedSum() uint64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.ackedSum
 }

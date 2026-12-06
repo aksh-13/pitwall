@@ -15,7 +15,7 @@ pub struct Metrics {
     pub skipped: AtomicU64,
     pub alerts: AtomicU64,
     pub restores: AtomicU64,
-    pub commit_errors: AtomicU64,
+    pub transactions: AtomicU64,
     pub twins: AtomicI64,
     /// delay = time the processor applied an event minus the time the car
     /// created it. `delay_buckets[i]` counts delays <= DELAY_BUCKETS_MS[i].
@@ -46,7 +46,7 @@ impl Metrics {
         counter("pitwall_processor_skipped_total", "Records that could not be decoded.", self.skipped.load(Relaxed));
         counter("pitwall_processor_alerts_total", "Alerts raised.", self.alerts.load(Relaxed));
         counter("pitwall_processor_restores_total", "Partitions whose twins were reloaded from Kafka.", self.restores.load(Relaxed));
-        counter("pitwall_processor_commit_errors_total", "Offset commits that failed.", self.commit_errors.load(Relaxed));
+        counter("pitwall_processor_transactions_total", "Transactions committed.", self.transactions.load(Relaxed));
 
         let name = "pitwall_processor_twins";
         let _ = writeln!(out, "# HELP {name} Twins held in memory.\n# TYPE {name} gauge\n{name} {}", self.twins.load(Relaxed));

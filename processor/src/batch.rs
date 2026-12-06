@@ -47,6 +47,28 @@ impl Batch {
         self.next.iter().map(|(p, o)| (*p, *o)).collect()
     }
 
+    /// The partitions that have something to commit, in order.
+    pub fn partitions(&self) -> Vec<i32> {
+        let mut parts: Vec<i32> = self.next.keys().copied().collect();
+        parts.sort_unstable();
+        parts
+    }
+
+    /// One partition's alerts, in the order they were raised.
+    pub fn alerts_for(&self, partition: i32) -> Vec<Alert> {
+        self.alerts.iter().filter(|(p, _)| *p == partition).map(|(_, a)| a.clone()).collect()
+    }
+
+    /// The newest version of each twin that changed in one partition.
+    pub fn twins_for(&self, partition: i32) -> Vec<Twin> {
+        self.twins.values().filter(|t| t.partition == partition).cloned().collect()
+    }
+
+    /// Where to resume reading one partition, if it has anything to commit.
+    pub fn next_offset(&self, partition: i32) -> Option<i64> {
+        self.next.get(&partition).copied()
+    }
+
     /// Forgets everything belonging to partitions this processor no longer
     /// owns. Their unwritten work is thrown away on purpose: whoever owns the
     /// partition next will redo it from the last committed offset.
@@ -144,6 +166,36 @@ mod tests {
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].1.vin, "B");
         assert_eq!(b.next_offsets(), vec![(1, 10)]);
+    }
+
+    // Each partition is committed in its own transaction, so the batch must be
+    // able to hand out one partition's work at a time.
+    #[test]
+    fn per_partition_views_only_show_that_partition() {
+        let mut b = Batch::new();
+        b.record(1, 9, Some(&twin("B", 1, 1)), vec![alert("B", 200)]);
+        b.record(0, 5, Some(&twin("A", 0, 1)), vec![alert("A", 100)]);
+
+        assert_eq!(b.partitions(), vec![0, 1], "sorted, one entry per partition");
+        let twins = b.twins_for(0);
+        assert_eq!(twins.len(), 1);
+        assert_eq!(twins[0].vin, "A");
+        let alerts = b.alerts_for(1);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].vin, "B");
+        assert_eq!(b.next_offset(0), Some(6));
+        assert_eq!(b.next_offset(7), None);
+    }
+
+    #[test]
+    fn partition_with_only_duplicates_is_still_listed() {
+        let mut b = Batch::new();
+        b.record(2, 3, None, vec![]);
+
+        assert_eq!(b.partitions(), vec![2], "its offset still has to be committed");
+        assert!(b.twins_for(2).is_empty());
+        assert!(b.alerts_for(2).is_empty());
+        assert_eq!(b.next_offset(2), Some(4));
     }
 
     #[test]

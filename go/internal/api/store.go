@@ -43,19 +43,24 @@ type Stats struct {
 	Lag         int64 `json:"lag"`
 	Processors  int   `json:"processors"`
 	AlertsTotal int   `json:"alerts_total"`
+	// DuplicateAlerts counts alert IDs seen more than once since the API
+	// started. The processor commits each alert exactly once, so this should
+	// stay at zero. Verify fails a run if it does not.
+	DuplicateAlerts int `json:"duplicate_alerts"`
 }
 
 // Store is the API's in-memory copy of the twins and recent alerts.
 type Store struct {
 	now func() time.Time
 
-	mu          sync.RWMutex
-	twins       map[string]twin.Twin
-	alerts      []twin.Alert        // oldest first, at most maxAlerts
-	alertIDs    map[string]struct{} // IDs of the alerts currently kept
-	alertsTotal int
-	lag         int64
-	processors  int
+	mu              sync.RWMutex
+	twins           map[string]twin.Twin
+	alerts          []twin.Alert        // oldest first, at most maxAlerts
+	alertIDs        map[string]struct{} // every alert ID seen since the API started
+	alertsTotal     int
+	duplicateAlerts int
+	lag             int64
+	processors      int
 
 	// For events per second: the fleet's applied total at the last few Ticks.
 	samples      []sample
@@ -82,20 +87,21 @@ func (s *Store) PutTwin(t twin.Twin) {
 	s.twins[t.VIN] = t
 }
 
-// AddAlert records an alert. After a processor crash the same alert can be
-// written to Kafka twice; the ID makes the repeat recognisable, and it is
-// ignored.
+// AddAlert records an alert. The processor commits each alert exactly once,
+// inside a transaction, and the API only reads committed records, so a
+// repeated ID should never arrive. If one does it is counted, not shown, and
+// verify treats any count above zero as a failure.
 func (s *Store) AddAlert(a twin.Alert) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, seen := s.alertIDs[a.ID]; seen {
+		s.duplicateAlerts++
 		return
 	}
 	s.alertIDs[a.ID] = struct{}{}
 	s.alerts = append(s.alerts, a)
 	s.alertsTotal++
 	if len(s.alerts) > maxAlerts {
-		delete(s.alertIDs, s.alerts[0].ID)
 		s.alerts = s.alerts[1:]
 	}
 }
@@ -176,12 +182,13 @@ func (s *Store) Stats() Stats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	st := Stats{
-		Cars:         len(s.twins),
-		AppliedTotal: s.appliedTotalLocked(),
-		EventsPerSec: s.eventsPerSec,
-		Lag:          s.lag,
-		Processors:   s.processors,
-		AlertsTotal:  s.alertsTotal,
+		Cars:            len(s.twins),
+		AppliedTotal:    s.appliedTotalLocked(),
+		EventsPerSec:    s.eventsPerSec,
+		Lag:             s.lag,
+		Processors:      s.processors,
+		AlertsTotal:     s.alertsTotal,
+		DuplicateAlerts: s.duplicateAlerts,
 	}
 	for _, t := range s.twins {
 		if s.vehicleLocked(t).Online {

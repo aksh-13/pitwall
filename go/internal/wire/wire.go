@@ -25,3 +25,19 @@ func CreatedMs(p *protos.Payload) int64 {
 	}
 	return p.GetCreatedAt().AsTime().UnixMilli()
 }
+
+// MixID scrambles a message ID (its created_at in milliseconds) into a
+// well-spread 64-bit number. Both ends keep a running sum of these: the
+// simulator over the messages it had acknowledged, the processor over the
+// events it applied. Equal sums mean the same set of messages, each counted
+// once. A count alone could not tell "one lost and another counted twice"
+// from "all correct"; the sum can.
+//
+// This is the splitmix64 finalizer. The Rust processor has the same function
+// (mix_id in processor/src/twin.rs) and the two must stay identical.
+func MixID(createdMs int64) uint64 {
+	z := uint64(createdMs) + 0x9E3779B97F4A7C15
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+	return z ^ (z >> 31)
+}
