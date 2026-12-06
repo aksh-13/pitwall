@@ -1,0 +1,178 @@
+# Pitwall: everything runs on one laptop.
+#
+# Kafka has two "listeners" (doors):
+#   localhost:9092  for programs running on your Mac (the simulator, verify)
+#   kafka:19092     for the other containers in this file
+#
+# PITWALL_NS is the "namespace": a prefix for every topic name and for the
+# processors' consumer group. A new namespace means brand-new, empty topics,
+# which is how each demo run starts clean without deleting anything.
+name: pitwall
+
+# Settings shared by every Pitwall service.
+x-env: &env
+  KAFKA_BROKERS: kafka:19092
+  PITWALL_NS: ${PITWALL_NS:-pitwall}
+  # Optional: read telemetry from a topic another system owns. Empty means
+  # the default, <namespace>_V.
+  PITWALL_TELEMETRY_TOPIC: ${PITWALL_TELEMETRY_TOPIC:-}
+
+# Both gateways are the same program; only the host port differs.
+x-gateway: &gateway
+  build: ./go
+  command: ["gateway"]
+  environment: *env
+  depends_on:
+    kafka-init:
+      condition: service_completed_successfully
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+    interval: 3s
+    timeout: 3s
+    retries: 20
+
+# Both processors are the same program. They join the same consumer group, so
+# Kafka splits the six partitions between them, and gives all six to whichever
+# one is left if the other dies.
+x-processor: &processor
+  build:
+    context: .
+    dockerfile: processor/Dockerfile
+  depends_on:
+    kafka-init:
+      condition: service_completed_successfully
+  # If the processor exits with an error, Docker starts it again and it
+  # rebuilds its state from Kafka.
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9100"]
+    interval: 3s
+    timeout: 3s
+    retries: 20
+
+services:
+  processor-1:
+    <<: *processor
+    environment:
+      <<: *env
+      PROCESSOR_ID: processor-1
+    ports:
+      - "9101:9100"
+
+  processor-2:
+    <<: *processor
+    environment:
+      <<: *env
+      PROCESSOR_ID: processor-2
+    ports:
+      - "9102:9100"
+
+  gateway-1:
+    <<: *gateway
+    ports:
+      - "8081:8080"
+
+  gateway-2:
+    <<: *gateway
+    ports:
+      - "8082:8080"
+
+  # The simulator, inside Docker. It is NOT started by "make up": it belongs
+  # to the "sim" profile and is used by scripts/measure.sh, so that the cars
+  # and the processors share one clock and one network. Day to day you run
+  # bin/simulator on your Mac instead.
+  simulator:
+    build: ./go
+    profiles: ["sim"]
+    command:
+      - simulator
+      - --cars=${CARS:-1000}
+      - --rate=${RATE:-1}
+      - --duration=${DURATION:-60s}
+      - --gateways=ws://gateway-1:8080/ws,ws://gateway-2:8080/ws
+      - --report=/out/report.json
+    volumes:
+      - ./out:/out
+    depends_on:
+      gateway-1:
+        condition: service_healthy
+      gateway-2:
+        condition: service_healthy
+
+  # Serves the dashboard at http://localhost:8090 and the JSON API under /api.
+  api:
+    build: ./go
+    command: ["api"]
+    environment: *env
+    ports:
+      - "8090:8090"
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8090/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  kafka:
+    image: apache/kafka:4.3.1
+    ports:
+      - "9092:9092"
+    environment:
+      # KRaft mode: one node acts as both broker and controller, no ZooKeeper.
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:19092,HOST://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:19092,HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # One broker, so every internal topic can only have one copy.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Topics are created on purpose by kafka-init, never by accident.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # Let the compacted twins topic actually get cleaned during a short demo.
+      KAFKA_LOG_CLEANER_BACKOFF_MS: 5000
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  # Runs once per namespace, creates the three topics, then exits.
+  kafka-init:
+    image: apache/kafka:4.3.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      NS: ${PITWALL_NS:-pitwall}
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        T=/opt/kafka/bin/kafka-topics.sh
+        B="--bootstrap-server kafka:19092"
+        # Raw telemetry from cars. 6 partitions = 6 lanes that can be processed in parallel.
+        # retention.ms: Kafka itself drops telemetry older than one hour.
+        $$T $$B --create --if-not-exists --topic "$${NS}_V" --partitions 6 --replication-factor 1 \
+          --config retention.ms=3600000
+        # Latest state per car. "compact" = Kafka keeps only the newest record per key (VIN).
+        $$T $$B --create --if-not-exists --topic "$${NS}_twins" --partitions 6 --replication-factor 1 \
+          --config cleanup.policy=compact --config segment.ms=60000 --config min.cleanable.dirty.ratio=0.1
+        # Alert events.
+        $$T $$B --create --if-not-exists --topic "$${NS}_alerts" --partitions 6 --replication-factor 1 \
+          --config retention.ms=3600000
+        echo "topics ready for namespace $${NS}"
+
+volumes:
+  kafka-data:
