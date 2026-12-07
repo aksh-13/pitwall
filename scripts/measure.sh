@@ -16,6 +16,9 @@ OUT="out/measurements.md"
 RATES="${RATES:-1 5 10 20 40 80}"   # messages per car per second to try
 CARS="${CARS:-1000}"
 STEP_SECONDS="${STEP_SECONDS:-30}"
+# After a start the processors spend a few seconds claiming their partitions.
+# Wait for that to finish, so the numbers describe steady running, not startup.
+SETTLE_SECONDS="${SETTLE_SECONDS:-20}"
 export CARS
 
 # run_sim_in_docker <rate> <seconds>: runs the simulator container to the end.
@@ -54,6 +57,7 @@ mkdir -p out
 # ---- 1. Latency at the default load ---------------------------------------
 export PITWALL_NS="measure-latency-$(date +%H%M%S)"
 fresh_start
+sleep "$SETTLE_SECONDS"
 say "Latency: ${CARS} cars at 1 message per second for 60 seconds"
 run_sim_in_docker 1 60
 wait_for_sim
@@ -69,6 +73,7 @@ ROWS=""
 for rate in $RATES; do
   export PITWALL_NS="measure-rate${rate}-$(date +%H%M%S)"
   fresh_start
+  sleep "$SETTLE_SECONDS"
   say "Throughput: ${CARS} cars at ${rate} messages per second each for ${STEP_SECONDS} seconds"
   run_sim_in_docker "$rate" "$STEP_SECONDS"
 
@@ -109,7 +114,7 @@ DOCKER="${DOCKER_CPUS} CPUs, ${DOCKER_MEM_GB} GB memory"
   echo
   echo "- Machine: ${CHIP}, ${CORES} cores, ${MEM_GB} GB memory"
   echo "- Docker was given: ${DOCKER}"
-  echo "- Everything ran on this one machine: 1 Kafka broker, 2 gateways, 2 processors, 1 API, and the simulator."
+  echo "- Everything ran on this one machine: 3 Kafka brokers, 2 gateways, 2 processors, 1 API, and the simulator."
   echo
   echo "## Latency at the default load"
   echo
@@ -125,7 +130,7 @@ DOCKER="${DOCKER_CPUS} CPUs, ${DOCKER_MEM_GB} GB memory"
   echo "## Throughput"
   echo
   echo "${CARS} cars for ${STEP_SECONDS} seconds at each rate. \"Kept up\" means the processors were at most about"
-  echo "three seconds behind near the end of the run, and verify then found every car's applied count equal to its acknowledged count."
+  echo "three seconds behind near the end of the run, and verify then passed for every car (count and message fingerprint)."
   echo
   echo "| Events per second asked for | Events per second the simulator sent | Applied per second, sampled once near the end | Lag near the end | Result |"
   echo "|---|---|---|---|---|"

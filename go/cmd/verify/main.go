@@ -29,7 +29,7 @@ func getJSON(client *http.Client, url string, into any) error {
 
 // waitUntilCaughtUp blocks until the processors have nothing left to read and
 // the totals have stopped moving, checked three times a second apart.
-func waitUntilCaughtUp(client *http.Client, apiURL string, timeout time.Duration) error {
+func waitUntilCaughtUp(client *http.Client, apiURL string, timeout time.Duration) (api.Stats, error) {
 	deadline := time.Now().Add(timeout)
 	calm, lastApplied := 0, uint64(0)
 	var last api.Stats
@@ -48,12 +48,12 @@ func waitUntilCaughtUp(client *http.Client, apiURL string, timeout time.Duration
 			}
 			lastApplied = st.AppliedTotal
 			if calm >= 3 {
-				return nil
+				return st, nil
 			}
 		}
 		time.Sleep(time.Second)
 	}
-	return fmt.Errorf("processors did not catch up within %s (lag %d, processors %d)", timeout, last.Lag, last.Processors)
+	return last, fmt.Errorf("processors did not catch up within %s (lag %d, processors %d)", timeout, last.Lag, last.Processors)
 }
 
 func run(reportPath, apiURL string, timeout time.Duration) error {
@@ -64,7 +64,8 @@ func run(reportPath, apiURL string, timeout time.Duration) error {
 	client := &http.Client{Timeout: 10 * time.Second}
 
 	fmt.Println("waiting for the processors to catch up...")
-	if err := waitUntilCaughtUp(client, apiURL, timeout); err != nil {
+	stats, err := waitUntilCaughtUp(client, apiURL, timeout)
+	if err != nil {
 		return err
 	}
 
@@ -73,7 +74,7 @@ func run(reportPath, apiURL string, timeout time.Duration) error {
 		return err
 	}
 
-	res := verify.Compare(report, vehicles)
+	res := verify.Compare(report, vehicles).WithDuplicateAlerts(stats.DuplicateAlerts)
 	fmt.Println(res.Summary())
 	for _, line := range res.Details(20) {
 		fmt.Println(line)

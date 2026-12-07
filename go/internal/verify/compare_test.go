@@ -9,6 +9,7 @@ import (
 	"pitwall/internal/api"
 	"pitwall/internal/sim"
 	"pitwall/internal/twin"
+	"pitwall/internal/wire"
 )
 
 func report(cars map[string]int) sim.Report {
@@ -128,5 +129,66 @@ func TestSummaryLine(t *testing.T) {
 	bad := Compare(report(map[string]int{"A": 10}), vehicles(map[string]uint64{"A": 8}))
 	if got := bad.Summary(); !strings.Contains(got, "FAIL") || !strings.Contains(got, "lost 2") {
 		t.Errorf("failing summary = %q", got)
+	}
+}
+
+// Same count, different messages: one lost and another applied twice. A count
+// check cannot see this. The fingerprint check must.
+func TestSameCountButDifferentMessagesFails(t *testing.T) {
+	r := sim.Report{TotalAcked: 2, Cars: map[string]sim.CarReport{
+		"A": {Acked: 2, AckedSum: wire.MixID(1000) + wire.MixID(2000)},
+	}}
+	// The processor applied message 2000 twice and never applied 1000.
+	v := []api.Vehicle{{Twin: twin.Twin{VIN: "A", Applied: 2, AppliedSum: wire.MixID(2000) + wire.MixID(2000)}}}
+
+	res := Compare(r, v)
+	if res.OK {
+		t.Fatal("OK = true although the applied messages are not the acknowledged ones")
+	}
+	if !reflect.DeepEqual(res.WrongSet, []string{"A"}) {
+		t.Errorf("WrongSet = %v, want [A]", res.WrongSet)
+	}
+	if !strings.Contains(res.Summary(), "wrong-set 1") {
+		t.Errorf("summary %q does not report the wrong set", res.Summary())
+	}
+}
+
+func TestMatchingFingerprintPasses(t *testing.T) {
+	sum := wire.MixID(1000) + wire.MixID(2000)
+	r := sim.Report{TotalAcked: 2, Cars: map[string]sim.CarReport{"A": {Acked: 2, AckedSum: sum}}}
+	v := []api.Vehicle{{Twin: twin.Twin{VIN: "A", Applied: 2, AppliedSum: sum}}}
+	if res := Compare(r, v); !res.OK || len(res.WrongSet) != 0 {
+		t.Fatalf("matching fingerprints did not pass: %+v", res)
+	}
+}
+
+func TestDuplicateAlertsFailTheRun(t *testing.T) {
+	clean := Compare(report(map[string]int{"A": 10}), vehicles(map[string]uint64{"A": 10}))
+	if res := clean.WithDuplicateAlerts(0); !res.OK {
+		t.Fatalf("zero duplicate alerts turned a pass into a fail: %+v", res)
+	}
+	res := clean.WithDuplicateAlerts(2)
+	if res.OK {
+		t.Fatal("OK = true although two alerts were committed twice")
+	}
+	if !strings.Contains(res.Summary(), "duplicate-alerts 2") {
+		t.Errorf("summary %q does not report the duplicate alerts", res.Summary())
+	}
+}
+
+// A run in which nothing was acknowledged proves nothing, so it must not pass.
+func TestNothingAcknowledgedFails(t *testing.T) {
+	res := Compare(sim.Report{Cars: map[string]sim.CarReport{}}, nil)
+	if res.OK {
+		t.Fatal("OK = true for a run with no acknowledged messages")
+	}
+	found := false
+	for _, line := range res.Details(20) {
+		if strings.Contains(line, "nothing was acknowledged") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("details do not explain the failure: %v", res.Details(20))
 	}
 }
